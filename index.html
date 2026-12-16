@@ -1070,7 +1070,7 @@
     <div class="brand">
       <h1>🌲 伐届QA</h1>
       <span class="brand-sub">読む＆聴く伐採届出ガイド</span>
-      <span class="ver-tag">v3.0</span>
+      <span class="ver-tag">v3.1</span>
     </div>
     <button type="button" class="btn-header" id="btn-voice-toggle">🔊 音声ON</button>
   </div>
@@ -1253,9 +1253,9 @@
           <div class="input-group" style="margin-bottom:0;">
             <label for="thinkingLevelSelect">🧠 思考レベル</label>
             <select id="thinkingLevelSelect">
-              <option value="LOW">Low (高速・省エネ)</option>
+              <option value="LOW">Low (高速・低コスト)</option>
               <option value="MEDIUM" selected>Medium (推奨バランス)</option>
-              <option value="HIGH">High (高精度・標準)</option>
+              <option value="HIGH">High (高精度・既定)</option>
             </select>
           </div>
         </div>
@@ -2085,21 +2085,41 @@
   // =========================================================
   // タブ2：一問一答（APIキーあり＝即答＋吸い上げ／なし＝リクエストのみ）
   // =========================================================
-  async function fetchWithTimeout(url, options, timeoutMs = 45000) {
+  async function fetchWithTimeout(url, options, timeoutMs = 60000) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try { return await fetch(url, { ...options, signal: controller.signal }); }
     finally { clearTimeout(timer); }
   }
 
-  async function callGeminiWithFallback(apiKey, basePayload, onStatusUpdate) {
+  // Gemini 3.6+ / 4系向け：非推奨・エラー原因となるサンプリングパラメータを除去
+  function sanitizePayload(payload) {
+    const clean = JSON.parse(JSON.stringify(payload));
+    if (clean.generationConfig) {
+      delete clean.generationConfig.temperature;
+      delete clean.generationConfig.topP;
+      delete clean.generationConfig.topK;
+      delete clean.generationConfig.frequencyPenalty;
+      delete clean.generationConfig.presencePenalty;
+      if (Object.keys(clean.generationConfig).length === 0) {
+        delete clean.generationConfig;
+      }
+    }
+    return clean;
+  }
+
+  async function callGeminiWithFallback(apiKey, basePayload, onStatusUpdate, thinkingLevelOverride) {
     let lastErrorMsg = "";
-    const selectedThinkingLevel = document.getElementById("thinkingLevelSelect")?.value || "MEDIUM";
+    const selectedThinkingLevel = thinkingLevelOverride || document.getElementById("thinkingLevelSelect")?.value || "MEDIUM";
+    const cleanBasePayload = sanitizePayload(basePayload);
 
     for (const modelName of MODEL_CANDIDATES) {
-      if (onStatusUpdate) onStatusUpdate(`${modelName} (${selectedThinkingLevel})`);
       const supportsThinking = modelName.startsWith("gemini-4") || modelName.startsWith("gemini-3");
-      const payloadWithThinking = JSON.parse(JSON.stringify(basePayload));
+      if (onStatusUpdate) {
+        onStatusUpdate(supportsThinking ? `${modelName} (${selectedThinkingLevel})` : modelName);
+      }
+
+      const payloadWithThinking = JSON.parse(JSON.stringify(cleanBasePayload));
       if (supportsThinking) {
         payloadWithThinking.generationConfig = {
           ...(payloadWithThinking.generationConfig || {}),
@@ -2108,18 +2128,20 @@
       }
 
       try {
+        let usedThinking = supportsThinking;
         let response = await fetchWithTimeout(
           `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
           { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payloadWithThinking) },
-          45000
+          60000
         );
         let data = await response.json();
 
         if (data.error && response.status === 400 && supportsThinking) {
+          usedThinking = false;
           response = await fetchWithTimeout(
             `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(basePayload) },
-            45000
+            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(cleanBasePayload) },
+            60000
           );
           data = await response.json();
         }
@@ -2129,15 +2151,25 @@
           continue;
         }
 
-        if (data.candidates && data.candidates[0] && data.candidates[0].content) {
-          const parts = data.candidates[0].content.parts || [];
-          const answerPart = parts.find(p => typeof p.text === "string" && !p.thought) || parts.find(p => typeof p.text === "string");
-          if (answerPart) {
-            return { text: answerPart.text, usedModel: `${modelName} [思考:${selectedThinkingLevel}]` };
+        const candidate = data.candidates && data.candidates[0];
+        if (candidate && candidate.content) {
+          const parts = candidate.content.parts || [];
+          const answerTexts = parts
+            .filter(p => typeof p.text === "string" && !p.thought)
+            .map(p => p.text);
+          const fallbackText = parts.find(p => typeof p.text === "string")?.text || "";
+          const finalText = answerTexts.length > 0 ? answerTexts.join("") : fallbackText;
+
+          if (finalText) {
+            return {
+              text: finalText,
+              usedModel: usedThinking ? `${modelName} [思考:${selectedThinkingLevel}]` : modelName,
+              truncated: candidate.finishReason === "MAX_TOKENS"
+            };
           }
         }
       } catch (err) {
-        lastErrorMsg = `[${modelName}] ${err.name === "AbortError" ? "タイムアウト(45秒超過)" : err.message}`;
+        lastErrorMsg = `[${modelName}] ${err.name === "AbortError" ? "タイムアウト(60秒超過)" : err.message}`;
       }
     }
     throw new Error(lastErrorMsg || "AIモデルでの通信に失敗しました。APIキーや利用制限をご確認ください。");
@@ -2246,10 +2278,10 @@ ${ruleText1}
 ${ruleText2}
 `;
 
+      // 思考モデルでは maxOutputTokens に内部思考トークンも含まれるため、上限固定を外して途切れを防止
       const requestBody = {
         system_instruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ parts: [{ text: question }] }],
-        generationConfig: { maxOutputTokens: 8192 }
+        contents: [{ parts: [{ text: question }] }]
       };
 
       const result = await callGeminiWithFallback(apiKey, requestBody, (m) => {
@@ -2264,9 +2296,14 @@ ${ruleText2}
         ? '<div class="sync-badge">✅ ご質問内容をFAQ候補として記録しました（ご協力ありがとうございます）</div>'
         : "";
 
+      const truncateHtml = result.truncated
+        ? '<div class="privacy-warn">⚠️ 回答が最大出力上限に達したため途中で終了しています。質問を少し絞って再度お試しください。</div>'
+        : "";
+
       resultArea.innerHTML = `
         <span class="model-badge">使用モデル: ${escapeHtml(result.usedModel)}</span>
         <div>${marked.parse(result.text)}</div>
+        ${truncateHtml}
         ${syncHtml}
       `;
     } catch (error) {
