@@ -1070,7 +1070,7 @@
     <div class="brand">
       <h1>🌲 伐届QA</h1>
       <span class="brand-sub">読む＆聴く伐採届出ガイド</span>
-      <span class="ver-tag">v3.1</span>
+      <span class="ver-tag">v3.1.1</span>
     </div>
     <button type="button" class="btn-header" id="btn-voice-toggle">🔊 音声ON</button>
   </div>
@@ -1301,7 +1301,7 @@
     "https://raw.githubusercontent.com/takada291/QA-forestry-rules001/refs/heads/main/rules001-001.md",
     "https://raw.githubusercontent.com/takada291/QA-forestry-rules001/refs/heads/main/rules001-002.md"
   ];
-  const MODEL_CANDIDATES = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"];
+  const MODEL_CANDIDATES = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"];
 
   const PREF_KEY = "batsutodoke_faq_prefs_v30";
   const SPEED_STEPS = [1.0, 1.25, 1.5];
@@ -2114,16 +2114,20 @@
     const cleanBasePayload = sanitizePayload(basePayload);
 
     for (const modelName of MODEL_CANDIDATES) {
-      const supportsThinking = modelName.startsWith("gemini-4") || modelName.startsWith("gemini-3");
+      const isHelium = modelName === "gemini-helium";
+      const supportsThinking = isHelium || modelName.startsWith("gemini-4") || modelName.startsWith("gemini-3");
+      // MINIMALはgemini-helium専用のため、他モデルへロールバック時はLOWへ安全補正
+      const effectiveThinkingLevel = (!isHelium && selectedThinkingLevel === "MINIMAL") ? "LOW" : selectedThinkingLevel;
+
       if (onStatusUpdate) {
-        onStatusUpdate(supportsThinking ? `${modelName} (${selectedThinkingLevel})` : modelName);
+        onStatusUpdate(supportsThinking ? `${modelName} (${effectiveThinkingLevel})` : modelName);
       }
 
       const payloadWithThinking = JSON.parse(JSON.stringify(cleanBasePayload));
       if (supportsThinking) {
         payloadWithThinking.generationConfig = {
           ...(payloadWithThinking.generationConfig || {}),
-          thinkingConfig: { thinkingLevel: selectedThinkingLevel }
+          thinkingConfig: { thinkingLevel: effectiveThinkingLevel }
         };
       }
 
@@ -2163,7 +2167,7 @@
           if (finalText) {
             return {
               text: finalText,
-              usedModel: usedThinking ? `${modelName} [思考:${selectedThinkingLevel}]` : modelName,
+              usedModel: usedThinking ? `${modelName} [思考:${effectiveThinkingLevel}]` : modelName,
               truncated: candidate.finishReason === "MAX_TOKENS"
             };
           }
